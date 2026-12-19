@@ -1,5 +1,6 @@
-streamlit
-psycopg2-binary
+streamlit>=1.37
 google-genai
 plotly
-gTTS
+gtts
+psycopg2-binary
+
