@@ -12,6 +12,8 @@ import io
 import re
 import base64
 import calendar
+import random
+import string
 
 # --- 1. SETUP & CONFIG ---
 MODEL_NAME = 'gemini-2.5-flash'
@@ -193,6 +195,19 @@ def setup_database_schema():
                       blood_pressure TEXT);''')
         conn.commit()
 
+        # ตารางคูปองรางวัล (1 คน ได้ 1 คูปองต่อ 1 milestone)
+        cur.execute('''CREATE TABLE IF NOT EXISTS coupons 
+                     (id SERIAL PRIMARY KEY, 
+                      email TEXT, 
+                      milestone INTEGER, 
+                      reward_name TEXT, 
+                      code TEXT UNIQUE, 
+                      status TEXT DEFAULT 'issued', 
+                      issued_at TEXT, 
+                      redeemed_at TEXT, 
+                      UNIQUE (email, milestone));''')
+        conn.commit()
+
         cur.close()
     except Exception as e:
         if conn:
@@ -326,6 +341,115 @@ def get_streak_badges(streak):
     for b in badges:
         b["unlocked"] = streak >= b["target"]
     return badges
+
+# --- Coupon / Reward System ---
+# รางวัลที่สุ่มได้ในแต่ละ milestone (แก้ไขรายการได้ตามต้องการ)
+REWARD_POOL = {
+    3:  ["ส่วนลด 5% ร้านสุขภาพพันธมิตร", "คูปองสลัด 1 กล่อง", "ส่วนลดน้ำผักผลไม้ 10 บาท"],
+    7:  ["ส่วนลด 10% ร้านสุขภาพพันธมิตร", "คูปองเมนูคลีน 1 มื้อ", "คูปองน้ำผักผลไม้ 1 แก้ว"],
+    14: ["ส่วนลด 15% ร้านสุขภาพพันธมิตร", "คูปองเมนูคลีน 2 มื้อ", "คูปองสมูทตี้ + สลัด"],
+    30: ["ส่วนลด 25% ร้านสุขภาพพันธมิตร", "คูปองเมนูคลีน 1 สัปดาห์", "บัตรกำนัล 300 บาท"],
+}
+
+def _generate_coupon_code(milestone):
+    chars = string.ascii_uppercase.replace("O", "").replace("I", "") + "23456789"
+    return f"NUT{milestone}-" + "".join(random.choices(chars, k=6))
+
+def issue_coupons(email, streak):
+    """เช็ก streak แล้วออกคูปองที่ยังไม่เคยได้ (สุ่มรางวัล) คืนค่ารายการคูปองที่ออกใหม่"""
+    new_coupons = []
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        for m in sorted(REWARD_POOL):
+            if streak < m:
+                continue
+            code = _generate_coupon_code(m)
+            reward = random.choice(REWARD_POOL[m])
+            cur.execute(
+                """INSERT INTO coupons (email, milestone, reward_name, code, status, issued_at)
+                   VALUES (%s, %s, %s, %s, 'issued', %s)
+                   ON CONFLICT DO NOTHING RETURNING milestone, reward_name, code""",
+                (email, m, reward, code, str(date.today()))
+            )
+            row = cur.fetchone()
+            if row:
+                new_coupons.append(row)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f"Error issuing coupons: {e}")
+    finally:
+        cur.close()
+        conn.close()
+    return new_coupons
+
+def get_user_coupons(email):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT milestone, reward_name, code, status, redeemed_at FROM coupons WHERE email = %s", (email,))
+        return {r["milestone"]: r for r in cur.fetchall()}
+    finally:
+        cur.close()
+        conn.close()
+
+def redeem_coupon(code):
+    """สำหรับ admin: ตัดสิทธิ์คูปอง คืนค่า (สำเร็จ?, ข้อความ)"""
+    code = code.strip().upper()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT email, reward_name, status FROM coupons WHERE code = %s", (code,))
+        c = cur.fetchone()
+        if not c:
+            return False, "❌ ไม่พบรหัสคูปองนี้"
+        if c["status"] == "redeemed":
+            return False, "⚠️ คูปองนี้ถูกใช้ไปแล้ว"
+        cur.execute("UPDATE coupons SET status='redeemed', redeemed_at=%s WHERE code=%s", (str(date.today()), code))
+        conn.commit()
+        return True, f"✅ ตัดสิทธิ์สำเร็จ: {c['reward_name']} (ผู้ใช้: {c['email']})"
+    except Exception as e:
+        conn.rollback()
+        return False, f"เกิดข้อผิดพลาด: {e}"
+    finally:
+        cur.close()
+        conn.close()
+
+def get_all_coupons():
+    """สำหรับ admin: ดึงคูปองทั้งหมด"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""SELECT code, email, milestone, reward_name, status, issued_at, redeemed_at 
+                       FROM coupons ORDER BY id DESC""")
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+@st.dialog("🎁 รางวัล & คูปองของคุณ")
+def show_coupon_popup(streak, new_coupons=None):
+    if new_coupons:
+        st.balloons()
+        st.success(f"🎉 ยินดีด้วย! คุณได้รับคูปองใหม่ {len(new_coupons)} ใบ")
+    st.caption("นำรหัสคูปองแจ้งกับ Admin ของระบบเพื่อรับรางวัล")
+
+    coupons = get_user_coupons(st.session_state.user_email)
+    for m in sorted(REWARD_POOL):
+        c = coupons.get(m)
+        with st.container(border=True):
+            if c:
+                done = c["status"] == "redeemed"
+                st.markdown(f"**เข้าใช้ต่อเนื่อง {m} วัน** — {c['reward_name']}")
+                st.code(c["code"], language=None)
+                if done:
+                    st.caption(f"✅ รับรางวัลแล้ว ({c['redeemed_at']})")
+                else:
+                    st.caption("🟢 ยังไม่ได้ใช้ — แจ้งรหัสนี้กับ Admin")
+            else:
+                st.markdown(f"🔒 **เข้าใช้ต่อเนื่อง {m} วัน**")
+                st.caption(f"อีก {m - streak} วัน จะได้รับคูปองสุ่ม")
 
 # --- Visual Gauge Bar Functions ---
 def render_bmi_bar(bmi_value):
@@ -546,6 +670,57 @@ def login_page():
                 else:
                     st.error("กรุณากรอกอีเมลให้ถูกต้อง")
 
+        # --- Admin: จัดการคูปอง (ตั้ง ADMIN_PASSWORD ใน Streamlit Secrets) ---
+        with st.expander("🔧 สำหรับ Admin"):
+            admin_pw = st.text_input("รหัสผ่าน Admin", type="password", key="admin_pw")
+            if admin_pw and admin_pw == st.secrets.get("ADMIN_PASSWORD", None):
+                # ตัดสิทธิ์คูปอง
+                st.markdown("**ตัดสิทธิ์คูปอง**")
+                coupon_code = st.text_input("รหัสคูปองจากผู้ใช้", placeholder="NUT7-XXXXXX", key="admin_code")
+                if st.button("ตัดสิทธิ์คูปอง", key="admin_redeem") and coupon_code:
+                    ok, msg = redeem_coupon(coupon_code)
+                    (st.success if ok else st.error)(msg)
+
+                # รายการคูปองทั้งหมด
+                st.markdown("---")
+                st.markdown("**รายการคูปองทั้งหมด**")
+                rows = get_all_coupons()
+                if not rows:
+                    st.info("ยังไม่มีการออกคูปอง")
+                else:
+                    total = len(rows)
+                    used = sum(1 for r in rows if r["status"] == "redeemed")
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("ออกทั้งหมด", total)
+                    m2.metric("ใช้แล้ว", used)
+                    m3.metric("ยังไม่ใช้", total - used)
+
+                    f1, f2 = st.columns(2)
+                    status_filter = f1.selectbox("สถานะ", ["ทั้งหมด", "ยังไม่ใช้", "ใช้แล้ว"], key="adm_status")
+                    search = f2.text_input("ค้นหา (อีเมล/รหัส)", key="adm_search")
+
+                    status_map = {"issued": "🟢 ยังไม่ใช้", "redeemed": "✅ ใช้แล้ว"}
+                    table = []
+                    for r in rows:
+                        if status_filter == "ยังไม่ใช้" and r["status"] != "issued":
+                            continue
+                        if status_filter == "ใช้แล้ว" and r["status"] != "redeemed":
+                            continue
+                        if search and search.strip().lower() not in (r["email"] + r["code"]).lower():
+                            continue
+                        table.append({
+                            "รหัสคูปอง": r["code"],
+                            "อีเมล": r["email"],
+                            "Milestone": f"{r['milestone']} วัน",
+                            "รางวัล": r["reward_name"],
+                            "สถานะ": status_map.get(r["status"], r["status"]),
+                            "วันที่ออก": r["issued_at"],
+                            "วันที่ใช้": r["redeemed_at"] or "-",
+                        })
+                    st.dataframe(table, use_container_width=True, hide_index=True)
+            elif admin_pw:
+                st.error("รหัสผ่านไม่ถูกต้อง")
+
 def profile_form(existing_data=None):
     is_edit = existing_data is not None
     st.markdown(f"""
@@ -692,6 +867,13 @@ else:
                     <div style="font-size: 1.5rem; font-weight: 700;">{streak} วัน</div>
                 </div>
                 """, unsafe_allow_html=True)
+
+            # --- COUPON: ออกคูปองอัตโนมัติ + popup ---
+            new_coupons = issue_coupons(st.session_state.user_email, streak)
+            if new_coupons:  # เด้งอัตโนมัติเฉพาะตอนได้คูปองใหม่
+                show_coupon_popup(streak, new_coupons)
+            if st.button("🎁 คูปอง/รางวัลของฉัน", key="btn_coupon"):
+                show_coupon_popup(streak)
 
             # --- STREAK BADGES & ACHIEVEMENTS EXPANDER ---
             badges = get_streak_badges(streak)
